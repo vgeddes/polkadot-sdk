@@ -129,6 +129,15 @@ struct Floors {
 	node: u64,
 }
 
+impl Floors {
+	fn read(store: &impl ArchiveStore, stream: &StreamId) -> Self {
+		store
+			.get(&floors_key(stream))
+			.and_then(|v| Self::decode(&mut &v[..]).ok())
+			.unwrap_or_default()
+	}
+}
+
 /// The `mmr_lib` node count for `leaf_count` leaves.
 fn mmr_size(leaf_count: u64) -> u64 {
 	if leaf_count == 0 {
@@ -265,7 +274,8 @@ where
 	}
 
 	/// Enable delivery accounting. Its baseline is the first finalized state observed after
-	/// this call; earlier sends and their confirmations are excluded together.
+	/// this call; earlier sends and their confirmations are excluded from the counters together.
+	/// Pending gauges also include the retained backlog from before the baseline.
 	pub fn with_metrics(mut self, metrics: Metrics) -> Self {
 		self.delivery = metrics.delivery();
 		self
@@ -287,11 +297,18 @@ where
 			return;
 		}
 		let Some(state) = self.state_at(finalized) else { return };
+		let backfill = self.backfill_pending();
 		if let Some(delivery) = &mut self.delivery {
 			delivery.observe(
 				state.into_iter().map(|(stream, state)| (stream, state.leaf_count)),
 				watermarks,
 				now,
+				|stream| {
+					let floor = Floors::read(&self.store, stream).payload;
+					(!backfill.contains(stream) ||
+						watermarks.get(stream).is_some_and(|up_to| *up_to >= floor))
+					.then_some(floor)
+				},
 				|stream, position| self.store.get(&payload_key(stream, position)),
 			);
 		}
@@ -324,10 +341,7 @@ where
 	}
 
 	fn floors(&self, stream: &StreamId) -> Floors {
-		self.store
-			.get(&floors_key(stream))
-			.and_then(|v| Floors::decode(&mut &v[..]).ok())
-			.unwrap_or_default()
+		Floors::read(&self.store, stream)
 	}
 
 	/// The stream states after `hash`. `None` if `hash` is not archived; empty for a block before
