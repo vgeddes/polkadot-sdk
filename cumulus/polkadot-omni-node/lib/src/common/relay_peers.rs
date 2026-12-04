@@ -30,9 +30,12 @@
 //! has its record cleared, which closes the instance and forgets the para's peers, as when a para
 //! on JAM clears its record; the peers it banned stay banned.
 
-use crate::common::para_peers::{self, Peers};
+use crate::common::{
+	discovery_metrics::Metrics,
+	para_peers::{self, Peers},
+};
 use codec::Encode;
-use cumulus_client_bootnodes::{ParanodeAnswer, SourceDiscovery};
+use cumulus_client_bootnodes::{DiscoveryRound, ParanodeAnswer, SourceDiscovery};
 use cumulus_primitives_core::ParaId;
 use cumulus_relay_chain_interface::RelayChainInterface;
 use futures::{channel::oneshot, FutureExt, Stream};
@@ -44,7 +47,7 @@ use sc_service::SpawnTaskHandle;
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	sync::Arc,
-	time::Duration,
+	time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
 
@@ -152,6 +155,7 @@ pub(crate) fn record_from(
 /// What [`records`] waits on between rounds.
 struct Rounds {
 	discovery: SourceDiscovery,
+	metrics: Metrics,
 	peers: Peers,
 	local_para_peer: PeerId,
 	allow_private_ip: bool,
@@ -185,50 +189,91 @@ fn records(rounds: Rounds) -> impl Stream<Item = Option<Vec<u8>>> + Unpin {
 			}
 			rounds.first = false;
 			let para_id = rounds.discovery.para_id();
-			let round = rounds.discovery.round(ROUND_TIMEOUT, rounds.local_para_peer).fuse();
-			let answers = futures::select! {
-				answers = Box::pin(round) => answers,
+			let started = Instant::now();
+			let round = rounds.discovery.round_with_stats(ROUND_TIMEOUT, rounds.local_para_peer);
+			let result = futures::select! {
+				result = Box::pin(round.fuse()) => result,
 				_ = &mut rounds.stop => {
 					rounds.stopped = true;
 					return Some((None, rounds));
 				},
 			};
-			let answers = match answers {
-				Ok(answers) => answers,
+			let round = match result {
+				Ok(round) => round,
 				Err(error) => {
+					rounds.metrics.relay_round("error", started.elapsed());
 					log::warn!(target: LOG_TARGET, "Discovery round of {para_id:?} failed: {error}");
 					continue;
 				},
 			};
-			let Some(record) =
-				record_from(&answers, rounds.previous.as_ref(), rounds.allow_private_ip)
-			else {
-				log::debug!(target: LOG_TARGET, "No usable node of {para_id:?} on the relay chain DHT yet");
+			let Some(record) = changed_record(
+				para_id,
+				round,
+				rounds.previous.as_ref(),
+				rounds.allow_private_ip,
+				&rounds.metrics,
+				started,
+			) else {
 				continue;
 			};
-			let chosen = Some((record.genesis, record.fork_id.clone()));
-			let dissenting = answers.iter().filter(|answer| dht_of(answer) != chosen).count();
-			if dissenting > 0 {
-				log::info!(
-					target: LOG_TARGET,
-					"{dissenting} of {} nodes of {para_id:?} name another DHT or none; left them out",
-					answers.len(),
-				);
-			}
-			if rounds.previous.as_ref() == Some(&record) {
-				continue;
-			}
-			log::info!(
-				target: LOG_TARGET,
-				"Found {} nodes of {para_id:?} on the relay chain DHT; its record has {} addresses",
-				answers.len(),
-				record.addresses.len(),
-			);
 			let value = record.encode();
 			rounds.previous = Some(record);
 			return Some((Some(value), rounds));
 		}
 	}))
+}
+
+/// Account for a completed round, including any usable answers received before its deadline.
+fn changed_record(
+	para: ParaId,
+	round: DiscoveryRound,
+	previous: Option<&BootnodeRecord>,
+	allow_private_ip: bool,
+	metrics: &Metrics,
+	started: Instant,
+) -> Option<BootnodeRecord> {
+	metrics.relay_providers(round.providers_asked);
+	if round.timed_out {
+		metrics.relay_timeout();
+	}
+	let answers = round.answers;
+	let Some(record) = record_from(&answers, previous, allow_private_ip) else {
+		metrics.relay_nodes(answers.len(), 0);
+		metrics.relay_round("no_record", started.elapsed());
+		log::debug!(target: LOG_TARGET, "No usable node of {para:?} on the relay chain DHT yet");
+		return None;
+	};
+	let chosen = (record.genesis, record.fork_id.clone());
+	let mut conflicting = 0;
+	let mut invalid = 0;
+	for answer in &answers {
+		match dht_of(answer) {
+			Some(dht) if dht != chosen => conflicting += 1,
+			None => invalid += 1,
+			_ => {},
+		}
+	}
+	metrics.relay_nodes(answers.len(), conflicting);
+	let dissenting = conflicting + invalid;
+	if dissenting > 0 {
+		log::info!(
+			target: LOG_TARGET,
+			"{dissenting} of {} nodes of {para:?} name another DHT or none; left them out",
+			answers.len(),
+		);
+	}
+	if previous == Some(&record) {
+		metrics.relay_round("unchanged", started.elapsed());
+		return None;
+	}
+	metrics.relay_round("changed", started.elapsed());
+	log::info!(
+		target: LOG_TARGET,
+		"Found {} nodes of {para:?} on the relay chain DHT; its record has {} addresses",
+		answers.len(),
+		record.addresses.len(),
+	);
+	Some(record)
 }
 
 /// A para followed by [`RelayPeers`].
@@ -251,6 +296,7 @@ pub(crate) struct RelayPeers {
 	allow_private_ip: bool,
 	queries: Arc<Semaphore>,
 	spawner: SpawnTaskHandle,
+	metrics: Metrics,
 	followed: Arc<parking_lot::Mutex<BTreeMap<ParaId, Followed>>>,
 }
 
@@ -264,6 +310,7 @@ pub(crate) struct RelayPeersParams {
 	pub kademlia: ClientKademlia,
 	pub allow_private_ip: bool,
 	pub spawner: SpawnTaskHandle,
+	pub metrics: Metrics,
 }
 
 impl RelayPeers {
@@ -278,6 +325,7 @@ impl RelayPeers {
 			allow_private_ip: params.allow_private_ip,
 			queries: para_peers::discovery_queries(),
 			spawner: params.spawner,
+			metrics: params.metrics,
 			followed: Default::default(),
 		}
 	}
@@ -298,20 +346,32 @@ impl RelayPeers {
 		.map(ParaId::from)
 		.collect::<BTreeSet<_>>();
 		let mut followed = self.followed.lock();
+		let skipped = paras.len() - usize::from(paras.contains(&self.own)) - wanted.len();
+		self.metrics.paras(wanted.len(), skipped);
 		for (para, entry) in followed.iter_mut() {
 			if !wanted.contains(para) && entry.stop.take().is_some() {
+				entry.peers.set_gauge(None);
+				self.metrics.unfollow(*para);
 				log::info!(target: LOG_TARGET, "No longer following {para:?}");
 			}
 		}
 		for para in wanted {
 			let local = self.parachain_network.local_peer_id();
 			let entry = followed.entry(para).or_insert_with(|| Followed {
-				peers: Peers::new(para.into(), self.allow_private_ip, local),
+				peers: Peers::with_metrics(
+					para.into(),
+					self.allow_private_ip,
+					local,
+					self.metrics.clone(),
+				),
 				stop: None,
 			});
 			if entry.stop.is_some() {
 				continue;
 			}
+			// The gauge belongs to the shared peer record. Only the follow set creates or
+			// removes its series, even if the previous worker is still shutting down.
+			entry.peers.set_gauge(self.metrics.follow(para));
 			let (stop, stopped) = oneshot::channel();
 			entry.stop = Some(stop);
 			log::info!(target: LOG_TARGET, "Following {para:?} on the relay chain DHT");
@@ -334,12 +394,14 @@ impl RelayPeers {
 		{
 			Ok(discovery) => discovery,
 			Err(error) => {
+				self.metrics.relay_init_error();
 				log::error!(target: LOG_TARGET, "Unable to discover {para:?}: {error}");
 				return;
 			},
 		};
 		let values = records(Rounds {
 			discovery,
+			metrics: self.metrics.clone(),
 			peers: peers.clone(),
 			local_para_peer: self.parachain_network.local_peer_id(),
 			allow_private_ip: self.allow_private_ip,
@@ -363,6 +425,8 @@ impl RelayPeers {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::common::discovery_metrics::scrape;
+	use prometheus_endpoint::Registry;
 
 	fn answer(
 		peer_id: PeerId,
@@ -491,5 +555,42 @@ mod tests {
 	#[test]
 	fn no_usable_answer_makes_no_record() {
 		assert_eq!(record_from(&[], None, false), None);
+	}
+
+	#[test]
+	fn deadlines_keep_partial_results_and_count_separately_from_record_changes() {
+		let registry = Registry::new();
+		let metrics = Metrics::register(Some(&registry)).expect("fresh registry; qed");
+		let para = 101.into();
+		let invalid = answer(ed25519_peer(), &["/ip4/8.8.8.8/tcp/1"], 1, Some("*"));
+		let answers = vec![
+			answer(ed25519_peer(), &["/ip4/8.8.8.8/tcp/1"], 1, None),
+			answer(ed25519_peer(), &["/ip4/1.1.1.1/tcp/1"], 1, None),
+			answer(ed25519_peer(), &["/ip4/8.8.4.4/tcp/1"], 2, None),
+			invalid.clone(),
+		];
+		let partial =
+			DiscoveryRound { answers: answers.clone(), providers_asked: 6, timed_out: true };
+		let record = changed_record(para, partial, None, false, &metrics, Instant::now())
+			.expect("the partial round has a usable majority; qed");
+
+		let same = DiscoveryRound { answers, providers_asked: 4, timed_out: false };
+		assert!(
+			changed_record(para, same, Some(&record), false, &metrics, Instant::now()).is_none()
+		);
+		let unusable =
+			DiscoveryRound { answers: vec![invalid], providers_asked: 1, timed_out: false };
+		assert!(changed_record(para, unusable, Some(&record), false, &metrics, Instant::now())
+			.is_none());
+
+		let exported = scrape(&registry);
+		for result in ["changed", "unchanged", "no_record"] {
+			assert!(exported.contains(&format!("relay_rounds_total{{result=\"{result}\"}} 1\n")));
+		}
+		assert!(exported.contains("relay_round_timeouts_total 1\n"));
+		assert!(exported.contains("relay_providers_queried_total 11\n"));
+		assert!(exported.contains("relay_nodes_answered_total 9\n"));
+		assert!(exported.contains("relay_nodes_conflicting_total 2\n"));
+		assert!(exported.contains("relay_round_duration_seconds_count 3\n"));
 	}
 }

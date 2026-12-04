@@ -113,6 +113,16 @@ type PendingResponse = BoxFuture<
 	(PeerId, Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled>),
 >;
 
+/// Answers and lookup statistics for a round of cross-parachain discovery.
+pub struct DiscoveryRound {
+	/// One answer per distinct non-local parachain node.
+	pub answers: Vec<ParanodeAnswer>,
+	/// Distinct relay-chain providers asked, counting a retried request only once.
+	pub providers_asked: usize,
+	/// Whether the deadline ended the lookup. Answers received before it are still usable.
+	pub timed_out: bool,
+}
+
 /// Finds the nodes of one other para on the relay chain DHT, a round at a time.
 pub struct SourceDiscovery {
 	para_id: ParaId,
@@ -191,6 +201,15 @@ impl SourceDiscovery {
 		timeout: Duration,
 		local_para_peer: PeerId,
 	) -> RelayChainResult<Vec<ParanodeAnswer>> {
+		Ok(self.round_with_stats(timeout, local_para_peer).await?.answers)
+	}
+
+	/// Run a discovery round and return its provider count and deadline status with its answers.
+	pub async fn round_with_stats(
+		&self,
+		timeout: Duration,
+		local_para_peer: PeerId,
+	) -> RelayChainResult<DiscoveryRound> {
 		let para_id = self.para_id;
 		// Subscribed before the lookup starts, so that none of its events is missed.
 		let events = self
@@ -216,12 +235,14 @@ impl SourceDiscovery {
 		let pending = FuturesUnordered::<PendingResponse>::new();
 		pin_mut!(pending);
 		let mut answers: Vec<ParanodeAnswer> = Vec::new();
+		let mut timed_out = false;
 		let deadline = tokio::time::sleep(timeout);
 		pin_mut!(deadline);
 
 		while looking_up || !pending.is_empty() || !finding.is_empty() {
 			tokio::select! {
 				_ = &mut deadline => {
+					timed_out = true;
 					debug!(target: LOG_TARGET, "A discovery round of {para_id:?} timed out");
 					break;
 				},
@@ -275,7 +296,7 @@ impl SourceDiscovery {
 			}
 		}
 		debug!(target: LOG_TARGET, "Found {} nodes of {para_id:?} on the relay chain DHT", answers.len());
-		Ok(answers)
+		Ok(DiscoveryRound { answers, providers_asked: asked.len(), timed_out })
 	}
 }
 

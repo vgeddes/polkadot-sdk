@@ -514,6 +514,7 @@ pub(crate) trait NodeSpec: BaseNodeSpec {
 								relay_chain_fork_id: relay_chain_fork_id.clone(),
 								kademlia,
 								allow_private_ip,
+								prometheus_registry: prometheus_registry.clone(),
 							},
 							relay_chain_interface.clone(),
 							&task_manager,

@@ -30,5 +30,5 @@ mod schema {
 }
 
 pub use config::{bootnode_request_response_config, paranode_protocol_name};
-pub use source::{decode_answer, ParanodeAnswer, SourceDiscovery};
+pub use source::{decode_answer, DiscoveryRound, ParanodeAnswer, SourceDiscovery};
 pub use task::{start_bootnode_tasks, StartBootnodeTasksParams};
