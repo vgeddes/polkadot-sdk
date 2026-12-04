@@ -26,6 +26,7 @@
 //! The own chain's peers, which the archive backfills from, are the ones sync is connected to.
 
 use crate::common::{
+	discovery_metrics::Metrics,
 	para_peers,
 	relay_peers::{RelayPeers, RelayPeersParams},
 	types::{ParachainBackend, ParachainClient},
@@ -79,6 +80,8 @@ pub(crate) struct SpecMsgNetwork<Block: NodeBlock> {
 	/// Opens instances on the other paras' DHTs.
 	pub kademlia: ClientKademlia,
 	pub allow_private_ip: bool,
+	/// The parachain registry for discovery metrics.
+	pub prometheus_registry: Option<prometheus_endpoint::Registry>,
 }
 /// The receiver a collator feeds its inherent and collations from.
 pub(crate) type SpecMsgReceiver = Arc<Receiver<Hash, dyn Transport>>;
@@ -114,6 +117,10 @@ where
 	let watermarks = Arc::new(parking_lot::Mutex::new(BTreeMap::new()));
 
 	let spawner = task_manager.spawn_handle();
+	let metrics = Metrics::register(net.prometheus_registry.as_ref()).unwrap_or_else(|error| {
+		log::warn!(target: LOG_TARGET, "Could not register peer discovery metrics: {error}");
+		Metrics::default()
+	});
 	let relay_peers = RelayPeers::new(RelayPeersParams {
 		own: para_id,
 		relay_chain_interface: relay_chain_interface.clone(),
@@ -123,6 +130,7 @@ where
 		kademlia: net.kademlia,
 		allow_private_ip: net.allow_private_ip,
 		spawner: spawner.clone(),
+		metrics,
 	});
 	let own_peers = Arc::new(parking_lot::Mutex::new(Vec::new()));
 	spawner.spawn(

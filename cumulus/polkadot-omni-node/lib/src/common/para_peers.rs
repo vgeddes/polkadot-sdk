@@ -38,6 +38,7 @@
 //! address with a non-global IP. An address a DHT reports for a peer must have the same shape,
 //! the `/p2p/<peer id>` being optional but, if there, that peer's.
 
+use super::discovery_metrics::{Metrics, PeerGauge};
 use codec::DecodeAll;
 use futures::{Stream, StreamExt};
 use ip_network::IpNetwork;
@@ -153,9 +154,9 @@ struct Banned {
 }
 
 impl Banned {
-	fn insert(&mut self, peer_id: PeerId) {
+	fn insert(&mut self, peer_id: PeerId) -> bool {
 		if !self.set.insert(peer_id) {
-			return;
+			return false;
 		}
 		self.order.push_back(peer_id);
 		if self.order.len() > MAX_BANNED {
@@ -163,6 +164,7 @@ impl Banned {
 				self.set.remove(&earliest);
 			}
 		}
+		true
 	}
 
 	fn contains(&self, peer_id: &PeerId) -> bool {
@@ -192,10 +194,12 @@ struct AddressRecord {
 	/// Discovered peers added since the current discovery round started.
 	added_this_round: usize,
 	banned: Banned,
+	metrics: Metrics,
+	gauge: Option<PeerGauge>,
 }
 
 impl AddressRecord {
-	fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId) -> Self {
+	fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId, metrics: Metrics) -> Self {
 		Self {
 			para_id,
 			allow_private_ip,
@@ -206,6 +210,14 @@ impl AddressRecord {
 			discovered: Vec::new(),
 			added_this_round: 0,
 			banned: Banned::default(),
+			metrics,
+			gauge: None,
+		}
+	}
+
+	fn update_gauge(&self) {
+		if let Some(gauge) = &self.gauge {
+			gauge.set(self.bootnodes.len(), self.discovered.len());
 		}
 	}
 
@@ -227,12 +239,14 @@ impl AddressRecord {
 		self.discovered
 			.retain(|peer| !bootnodes.iter().any(|(bootnode, _)| *bootnode == peer.peer_id));
 		self.bootnodes = bootnodes;
+		self.update_gauge();
 	}
 
 	/// Forget the bootnodes and the discovered peers. The banned peers stay banned.
 	fn clear(&mut self) {
 		self.cleared_bootnodes = self.bootnodes.drain(..).map(|(peer_id, _)| peer_id).collect();
 		self.discovered.clear();
+		self.update_gauge();
 	}
 
 	/// Make `addresses` this node's own, which no discovered peer keeps.
@@ -283,6 +297,8 @@ impl AddressRecord {
 		tracing::debug!(target: LOG_TARGET, para_id = self.para_id, %peer_id, "Discovered a peer of the para.");
 		self.discovered.push(Discovered { peer_id, addresses, failures: 0 });
 		self.added_this_round += 1;
+		self.metrics.peer_event("discovered");
+		self.update_gauge();
 		true
 	}
 
@@ -299,10 +315,11 @@ impl AddressRecord {
 				if self.is_bootnode(&peer_id) || self.cleared_bootnodes.contains(&peer_id) {
 					// TODO: open question; governance listed the bootnode, so it is not banned.
 					tracing::error!(target: LOG_TARGET, para_id, %peer_id, "A bootnode of the para returned data that fails the root check.");
+					self.metrics.peer_event("bad_bootnode");
 				} else {
 					// A peer that already left the record, e.g. after failures, is banned too.
 					tracing::error!(target: LOG_TARGET, para_id, %peer_id, "A former peer of the para returned data that fails the root check; banning it.");
-					self.banned.insert(peer_id);
+					self.ban(peer_id);
 				}
 			}
 			// A bootnode stays until a record replaces or clears it.
@@ -316,13 +333,22 @@ impl AddressRecord {
 				if peer.failures >= FAILURES_TO_REMOVE {
 					tracing::debug!(target: LOG_TARGET, para_id, %peer_id, ?outcome, "Removing a peer of the para.");
 					self.discovered.remove(index);
+					self.metrics.peer_event("evicted");
+					self.update_gauge();
 				}
 			},
 			Outcome::Garbage => {
 				tracing::error!(target: LOG_TARGET, para_id, %peer_id, "A peer of the para returned data that fails the root check; banning it.");
 				self.discovered.remove(index);
-				self.banned.insert(peer_id);
+				self.ban(peer_id);
+				self.update_gauge();
 			},
+		}
+	}
+
+	fn ban(&mut self, peer_id: PeerId) {
+		if self.banned.insert(peer_id) {
+			self.metrics.peer_event("banned");
 		}
 	}
 
@@ -366,8 +392,30 @@ pub(crate) struct Peers(Arc<Mutex<AddressRecord>>);
 impl Peers {
 	/// The peers of `para_id`, never `local_peer_id`, keeping non-global addresses only with
 	/// `allow_private_ip`.
-	pub(crate) fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId) -> Self {
-		Self(Arc::new(Mutex::new(AddressRecord::new(para_id, allow_private_ip, local_peer_id))))
+	pub(crate) fn with_metrics(
+		para_id: u32,
+		allow_private_ip: bool,
+		local_peer_id: PeerId,
+		metrics: Metrics,
+	) -> Self {
+		Self(Arc::new(Mutex::new(AddressRecord::new(
+			para_id,
+			allow_private_ip,
+			local_peer_id,
+			metrics,
+		))))
+	}
+
+	#[cfg(test)]
+	fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId) -> Self {
+		Self::with_metrics(para_id, allow_private_ip, local_peer_id, Metrics::default())
+	}
+
+	/// Expose this record's current peer counts while following its para.
+	pub(crate) fn set_gauge(&self, gauge: Option<PeerGauge>) {
+		let mut record = self.lock();
+		record.gauge = gauge;
+		record.update_gauge();
 	}
 
 	fn lock(&self) -> MutexGuard<'_, AddressRecord> {
@@ -416,7 +464,21 @@ struct Dht {
 	genesis: [u8; 32],
 	fork_id: ForkId,
 	/// The discovery query in flight, holding one of the shared permits until it ends.
-	query: Option<(Litep2pKademliaQueryId, OwnedSemaphorePermit)>,
+	query: Option<PendingQuery>,
+}
+
+/// Account for a query once, including when a replacement query or a closed instance drops it.
+struct PendingQuery {
+	id: Litep2pKademliaQueryId,
+	_permit: OwnedSemaphorePermit,
+	metrics: Metrics,
+	result: &'static str,
+}
+
+impl Drop for PendingQuery {
+	fn drop(&mut self) {
+		self.metrics.dht_query(self.result);
+	}
 }
 
 impl Dht {
@@ -434,22 +496,29 @@ impl Dht {
 
 	/// Ask the DHT for more peers if one of `queries`' permits is free. A query of this instance
 	/// that has not ended by now is given up on, and its permit freed.
-	async fn query(&mut self, queries: &Arc<Semaphore>, para_id: u32) {
+	async fn query(&mut self, queries: &Arc<Semaphore>, para_id: u32, metrics: &Metrics) {
 		self.query = None;
 		match queries.clone().try_acquire_owned() {
 			Ok(permit) => {
 				let query_id = self.handle.find_node(PeerId::random().into()).await;
-				self.query = Some((query_id, permit));
+				self.query = Some(PendingQuery {
+					id: query_id,
+					_permit: permit,
+					metrics: metrics.clone(),
+					result: "abandoned",
+				});
 			},
 			Err(_) => {
+				metrics.dht_query("skipped_no_permit");
 				tracing::debug!(target: LOG_TARGET, para_id, "Skipping a discovery round: too many discovery queries in flight.")
 			},
 		}
 	}
 
 	/// Note that the query `query_id` ended.
-	fn ended(&mut self, query_id: Litep2pKademliaQueryId) {
-		if self.query.as_ref().is_some_and(|(id, _)| *id == query_id) {
+	fn ended(&mut self, query_id: Litep2pKademliaQueryId, result: &'static str) {
+		if let Some(query) = self.query.as_mut().filter(|query| query.id == query_id) {
+			query.result = result;
 			self.query = None;
 		}
 	}
@@ -608,9 +677,9 @@ pub(crate) async fn discover(
 	local: impl NetworkStateInfo,
 	queries: Arc<Semaphore>,
 ) {
-	let (para_id, allow_private_ip) = {
+	let (para_id, allow_private_ip, metrics) = {
 		let record = peers.lock();
-		(record.para_id, record.allow_private_ip)
+		(record.para_id, record.allow_private_ip, record.metrics.clone())
 	};
 	let mut dht = None;
 	let mut rejoins = Rejoins::default();
@@ -638,7 +707,7 @@ pub(crate) async fn discover(
 				match event {
 					Some(Litep2pKademliaEvent::FindNodeSuccess { query_id, peers: found, .. }) => {
 						if let Some(dht) = dht.as_mut() {
-							dht.ended(query_id);
+							dht.ended(query_id, "succeeded");
 						}
 						let mut record = peers.lock();
 						record.set_own_addresses(
@@ -651,7 +720,7 @@ pub(crate) async fn discover(
 					},
 					Some(Litep2pKademliaEvent::QueryFailed { query_id }) => {
 						if let Some(dht) = dht.as_mut() {
-							dht.ended(query_id);
+							dht.ended(query_id, "failed");
 						}
 					},
 					Some(_) => {},
@@ -669,7 +738,7 @@ pub(crate) async fn discover(
 					record.is_full()
 				};
 				if let Some(dht) = dht.as_mut().filter(|_| !full) {
-					dht.query(&queries, para_id).await;
+					dht.query(&queries, para_id, &metrics).await;
 				}
 				continue;
 			},
@@ -683,8 +752,8 @@ pub(crate) async fn discover(
 /// Seed `dht` with the record in `value`, opening an instance first if the record names a DHT
 /// `dht` is not on, and make the record's nodes the bootnodes in `peers`. A cleared record closes
 /// the instance and forgets the para's peers, except the banned ones. A value that does not
-/// decode or has an invalid fork id, or an instance that cannot be opened, leaves both as they
-/// are. Returns whether an instance was opened.
+/// decode or has an invalid fork id leaves both as they are. If the instance cannot be opened,
+/// the record's bootnodes are still kept. Returns whether an instance was opened.
 async fn on_value(
 	dht: &mut Option<Dht>,
 	kademlia: &impl Join,
@@ -720,6 +789,7 @@ async fn on_value(
 		let fork_id = Some(fork_id).filter(|id| !id.is_empty());
 		match kademlia.join(&record.genesis, fork_id, allow_private_ip).await {
 			Some(handle) => {
+				peers.lock().metrics.dht_join("joined");
 				tracing::info!(target: LOG_TARGET, para_id, "Joined the para's DHT.");
 				let new = Dht {
 					handle,
@@ -736,6 +806,7 @@ async fn on_value(
 			// The libp2p backend cannot open one. The record's bootnodes are still the para's
 			// peers: only the peers the para's DHT would add are missing.
 			None => {
+				peers.lock().metrics.dht_join("failed");
 				tracing::error!(target: LOG_TARGET, para_id, "Unable to join the para's DHT; using only the bootnodes of its record.")
 			},
 		}
@@ -752,6 +823,8 @@ async fn on_value(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::common::discovery_metrics::scrape;
+	use prometheus_endpoint::Registry;
 
 	/// [`super::discover`] into a record of its own, as the tests ran it before it took one.
 	async fn discover(
@@ -814,7 +887,7 @@ mod tests {
 	}
 
 	fn address_record(allow_private_ip: bool) -> AddressRecord {
-		AddressRecord::new(0, allow_private_ip, ours())
+		AddressRecord::new(0, allow_private_ip, ours(), Metrics::default())
 	}
 
 	fn shared_peers() -> Peers {
@@ -917,7 +990,10 @@ mod tests {
 		drop(config);
 		let record = record(&[(1, "/ip4/8.8.8.8/tcp/1"), (2, "/ip4/8.8.4.4/tcp/2")]).encode();
 		let values = futures::stream::iter([Some(record.clone())]);
-		let peers = Peers::new(0, true, ours());
+		let registry = Registry::new();
+		let metrics = Metrics::register(Some(&registry)).expect("fresh registry; qed");
+		let peers = Peers::with_metrics(0, true, ours(), metrics.clone());
+		peers.set_gauge(metrics.follow(0.into()));
 
 		let run = super::discover(
 			peers.clone(),
@@ -930,6 +1006,9 @@ mod tests {
 		tokio::time::timeout(Duration::from_secs(5), run).await.expect("the run ends");
 		let found: Vec<PeerId> = peers.peers().into_iter().map(|(peer_id, _)| peer_id).collect();
 		assert_eq!(found, vec![peer(1), peer(2)]);
+		let exported = scrape(&registry);
+		assert!(exported.contains("discovery_dht_joins_total{result=\"failed\"} 1\n"));
+		assert!(exported.contains("discovery_peers{origin=\"relay_bootnode\",para_id=\"0\"} 2\n"));
 	}
 
 	/// A global address of a discovered peer; Kademlia reports addresses without the peer id.
@@ -1054,6 +1133,40 @@ mod tests {
 		assert_eq!(ids(&record)[0], peer(1));
 		record.set_bootnodes(Vec::new());
 		assert!(record.found(peer(1), [at(1)]));
+	}
+
+	#[test]
+	fn published_peer_metrics_follow_pool_mutations() {
+		let registry = Registry::new();
+		let metrics = Metrics::register(Some(&registry)).expect("fresh registry; qed");
+		let peers = Peers::with_metrics(1, true, ours(), metrics.clone());
+		peers.set_gauge(metrics.follow(1.into()));
+		{
+			let mut record = peers.lock();
+			for id in 1..=4 {
+				assert!(record.found(peer(id), [at(1)]));
+			}
+			assert!(!record.found(peer(2), [at(2)]));
+			record.set_bootnodes(vec![(peer(1), at(1))]);
+			record.report(peer(1), Outcome::Garbage);
+			report(&mut record, peer(2), Outcome::RequestFailed, FAILURES_TO_REMOVE);
+			report(&mut record, peer(3), Outcome::Garbage, 2);
+		}
+		let exported = scrape(&registry);
+		for sample in [
+			"discovery_peers{origin=\"para_dht\",para_id=\"1\"} 1",
+			"discovery_peers{origin=\"relay_bootnode\",para_id=\"1\"} 1",
+			"discovery_peer_events_total{event=\"discovered\"} 4",
+			"discovery_peer_events_total{event=\"bad_bootnode\"} 1",
+			"discovery_peer_events_total{event=\"evicted\"} 1",
+			"discovery_peer_events_total{event=\"banned\"} 1",
+		] {
+			assert!(exported.lines().any(|line| line.ends_with(sample)), "{sample}");
+		}
+		peers.lock().clear();
+		let exported = scrape(&registry);
+		assert!(exported.contains("discovery_peers{origin=\"para_dht\",para_id=\"1\"} 0\n"));
+		assert!(exported.contains("discovery_peers{origin=\"relay_bootnode\",para_id=\"1\"} 0\n"));
 	}
 
 	#[test]
@@ -1364,24 +1477,32 @@ mod tests {
 	#[tokio::test]
 	async fn discovery_queries_across_paras_share_a_bounded_number_of_permits() {
 		let queries = discovery_queries();
+		let registry = Registry::new();
+		let metrics = Metrics::register(Some(&registry)).expect("fresh registry; qed");
 		let mut dhts = (0..=MAX_DISCOVERY_QUERIES_IN_FLIGHT).map(|_| dht()).collect::<Vec<_>>();
 		for dht in &mut dhts {
-			dht.query(&queries, 0).await;
+			dht.query(&queries, 0, &metrics).await;
 		}
 		let (last, querying) = dhts.split_last_mut().expect("there are several; qed");
 		assert!(querying.iter().all(|dht| dht.query.is_some()));
 		assert!(last.query.is_none(), "every permit is taken");
 
 		// A query that ends frees its permit, and one that has not ended by the next round too.
-		let (query_id, _) = querying[0].query.as_ref().expect("it queries; qed");
-		let query_id = *query_id;
-		querying[0].ended(query_id);
-		last.query(&queries, 0).await;
+		let query_id = querying[0].query.as_ref().expect("it queries; qed").id;
+		querying[0].ended(query_id, "succeeded");
+		last.query(&queries, 0, &metrics).await;
 		assert!(last.query.is_some(), "it took the permit the ended query freed");
-		last.query(&queries, 0).await;
+		last.query(&queries, 0, &metrics).await;
 		assert!(last.query.is_some(), "it took the permit its own query freed");
 		assert!(querying[0].query.is_none());
 		assert_eq!(queries.available_permits(), 0);
+		let query_id = last.query.as_ref().expect("it queries; qed").id;
+		last.ended(query_id, "failed");
+		let exported = scrape(&registry);
+		for result in ["succeeded", "failed", "skipped_no_permit", "abandoned"] {
+			assert!(exported
+				.contains(&format!("discovery_dht_queries_total{{result=\"{result}\"}} 1\n")));
+		}
 	}
 
 	#[tokio::test]
